@@ -1,6 +1,6 @@
 # LLVM BOLT 跨基本块常量传播与立即数乘法折叠
 
-[代码补丁](bolt-opt.patch) · [Docker 镜像](bolt-opt.tar.gz) · [设计与实验报告](设计与实验报告.md) · [实验汇总](results-v2/summary.csv) · [原始数据](results-v2/raw.csv)
+[代码补丁](bolt-opt.patch) · [Docker 镜像](bolt-opt.tar.gz) · [设计与实验报告](report.md) · [实验汇总](results-v2/summary.csv) · [原始数据](results-v2/raw.csv)
 
 项目基于 [LLVM main 1a35b54ddfe7](https://github.com/llvm/llvm-project/tree/1a35b54ddfe7df5995d96b4de0e1c29aba173fad)，面向 Linux x86-64。补丁包含两项默认关闭的优化及对应的 LLVM 回归测试。
 
@@ -28,7 +28,7 @@ docker run --rm --platform linux/amd64 bolt-opt:2.0 --rounds 2 --iterations 1000
 
 | 路径 | 内容与用途 |
 |---|---|
-| [设计与实验报告.md](设计与实验报告.md) | 优化动机、算法与实现、实验分析和局限性 |
+| [report.md](report.md) | 优化动机、算法与实现、实验分析和局限性 |
 | [bolt-opt.patch](bolt-opt.patch) | 基于上述 LLVM 提交的完整补丁，含两项回归测试 |
 | [bolt-opt.tar.gz](bolt-opt.tar.gz) | 可直接导入的 Linux amd64 镜像，入口为 `/app/scripts/run.py` |
 | [bench/](bench/) | [分支内核](bench/guards.S)、[乘法内核](bench/kernel.S)、[哈希负载](bench/hash.c)、参考计算和计时逻辑 |
