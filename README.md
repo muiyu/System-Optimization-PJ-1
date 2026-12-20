@@ -113,5 +113,3 @@ GIT_CEILING_DIRECTORIES="$(dirname "$LLVM_SRC")" git -C "$LLVM_SRC" apply --chec
 .venv/bin/python scripts/package.py
 .venv/bin/python scripts/verify-image.py
 ```
-
-本次验证环境没有 Docker 守护进程，未直接执行 `docker load` 或 `docker run`。已检查归档清单、OCI 摘要和动态依赖，并从解包目录运行短测，见 [image-smoke.log](results-v2/image-smoke.log)。短测使用宿主机内核，计时结果不纳入正式统计。
