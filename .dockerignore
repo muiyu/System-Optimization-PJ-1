@@ -1,0 +1,7 @@
+results/
+*.tar.gz
+*.zip
+.git/
+
+.venv/
+.migration/
