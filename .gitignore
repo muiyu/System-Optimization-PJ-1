@@ -1,0 +1,9 @@
+/.venv/
+/.migration/
+/bin/
+/workloads/
+/rerun/
+/results/
+__pycache__/
+*.pyc
+*.bolt
