@@ -1,0 +1,13 @@
+BOLT-INFO: Target architecture: x86_64
+BOLT-INFO: BOLT version: 1a35b54ddfe7df5995d96b4de0e1c29aba173fad+bolt-opt
+BOLT-INFO: first alloc address is 0x400000
+BOLT-INFO: creating new program header table at address 0x600000, offset 0x200000
+BOLT-INFO: enabling relocation mode
+BOLT-WARNING: ignoring symbol __bss_start at 0x404058, which lies outside .bss
+BOLT-WARNING: split function detected on input : ns.cold. The support is limited in relocation mode
+BOLT-INFO: 0 out of 13 functions in the binary (0.0%) have non-empty execution profile
+BOLT-INFO: 10 instructions were shortened
+BOLT-INFO: removed 4 empty blocks
+BOLT-INFO: SCTC: patched 1 tail calls (1 forward) tail calls (0 backward) from a total of 1 while removing 0 double jumps and removing 1 basic blocks totalling 5 bytes of code. CTCs total execution count is 0 and the number of times CTCs are taken is 0
+BOLT-INFO: patched build-id (flipped first and last bits)
+BOLT-INFO: setting _end to 0x800628

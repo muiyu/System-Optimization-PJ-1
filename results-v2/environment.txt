@@ -1,0 +1,14 @@
+model name	: Intel(R) Xeon(R) Gold 6326 CPU @ 2.90GHz
+uname_result(system='Linux', node='554d646e766c', release='3.10.0-957.el7.x86_64', version='#1 SMP Thu Nov 8 23:39:32 UTC 2018', machine='x86_64')
+Namespace(rounds=16, iterations=30000000, out=PosixPath('.migration/tmp/clean-experiment'), cpu=26)
+['--lite=0', '--no-threads', '--bolt-info=0', '--peepholes=none']
+['--x86-fold-imul', '--inter-bb-const-prop']
+a6357c334e28fd9270517b414d28c5f79c55a43c3d90d49d57935707d3bd3abb
+LLVM (http://llvm.org/):
+  LLVM version 24.0.0git
+  DEBUG build.
+BOLT revision 1a35b54ddfe7df5995d96b4de0e1c29aba173fad+bolt-opt
+
+  Registered Targets:
+    x86    - 32-bit X86: Pentium-Pro and above
+    x86-64 - 64-bit X86: EM64T and AMD64

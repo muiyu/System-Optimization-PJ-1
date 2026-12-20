@@ -1,0 +1,11 @@
+cmp PASS live_of
+cmp PASS wide64
+cmp PASS live_dst
+cmp PASS mixed
+cmp PASS gap
+cmp PASS source
+cmp PASS hash_gcc
+cmp PASS live_flags
+cmp PASS conflict
+cmp PASS partial
+cmp PASS alias64

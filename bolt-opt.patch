@@ -1,0 +1,552 @@
+diff --git a/bolt/include/bolt/Core/MCPlusBuilder.h b/bolt/include/bolt/Core/MCPlusBuilder.h
+index 04621e8..245d159 100644
+--- a/bolt/include/bolt/Core/MCPlusBuilder.h
++++ b/bolt/include/bolt/Core/MCPlusBuilder.h
+@@ -1733,6 +1733,25 @@ public:
+     llvm_unreachable("not implemented");
+   }
+ 
++  /// Missing keys denote unknown values. Targets must kill unsupported facts.
++  using RegConstants = std::map<unsigned, uint32_t>;
++  virtual void transferConstants(const MCInst &, RegConstants &Values) const {
++    Values.clear();
++  }
++  virtual std::optional<bool>
++  evaluateConstantBranch(const MCInst &Cmp, const MCInst &Jcc,
++                         const RegConstants &Values) const {
++    return std::nullopt;
++  }
++  virtual bool overwritesArithmeticFlags(const MCInst &) const { return false; }
++
++  /// Fold two consecutive immediate multiplies into First if Next makes
++  /// their flags dead. On success the caller must erase Second.
++  virtual bool foldImmediateMultiplies(MCInst &First, const MCInst &Second,
++                                       const MCInst &Next) const {
++    return false;
++  }
++
+   /// Replace instruction with a shorter version that could be relaxed later
+   /// if needed.
+   virtual bool shortenInstruction(MCInst &Inst,
+diff --git a/bolt/include/bolt/Passes/BinaryPasses.h b/bolt/include/bolt/Passes/BinaryPasses.h
+index 7cd1de5..e9f1314 100644
+--- a/bolt/include/bolt/Passes/BinaryPasses.h
++++ b/bolt/include/bolt/Passes/BinaryPasses.h
+@@ -121,6 +121,15 @@ public:
+   Error runOnFunctions(BinaryContext &) override;
+ };
+ 
++/// Solve forward must-constants before removing provably infeasible edges.
++class InterBBConstProp : public BinaryFunctionPass {
++public:
++  explicit InterBBConstProp(const cl::opt<bool> &PrintPass)
++      : BinaryFunctionPass(PrintPass) {}
++  const char *getName() const override { return "inter-bb-const-prop"; }
++  Error runOnFunctions(BinaryContext &BC) override;
++};
++
+ /// Detect and eliminate unreachable basic blocks. We could have those
+ /// filled with nops and they are used for alignment.
+ class EliminateUnreachableBlocks : public BinaryFunctionPass {
+diff --git a/bolt/lib/Passes/BinaryPasses.cpp b/bolt/lib/Passes/BinaryPasses.cpp
+index ae7d411..159f053 100644
+--- a/bolt/lib/Passes/BinaryPasses.cpp
++++ b/bolt/lib/Passes/BinaryPasses.cpp
+@@ -18,7 +18,9 @@
+ #include "bolt/Passes/ReorderAlgorithm.h"
+ #include "bolt/Passes/ReorderFunctions.h"
+ #include "bolt/Utils/CommandLineOpts.h"
++#include "llvm/ADT/DenseMap.h"
+ #include "llvm/ADT/STLExtras.h"
++#include "llvm/ADT/SetVector.h"
+ #include "llvm/ADT/Statistic.h"
+ #include "llvm/Support/CommandLine.h"
+ #include <atomic>
+@@ -141,6 +143,15 @@ static cl::opt<bool> MinBranchClusters(
+              "branches"),
+     cl::Hidden, cl::cat(BoltOptCategory));
+ 
++static cl::opt<bool> EliminateConstantBranches(
++    "redundant-branch-elimination",
++    cl::desc("rewrite branches proven by --inter-bb-const-prop"),
++    cl::init(true), cl::cat(BoltOptCategory));
++
++static cl::opt<bool> X86FoldIMul(
++    "x86-fold-imul", cl::desc("fold adjacent immediate multiplies on x86"),
++    cl::init(false), cl::cat(BoltOptCategory));
++
+ static cl::list<Peepholes::PeepholeOpts> Peepholes(
+     "peepholes", cl::CommaSeparated, cl::desc("enable peephole optimizations"),
+     cl::value_desc("opt1,opt2,opt3,..."),
+@@ -387,6 +398,103 @@ Error NormalizeCFG::runOnFunctions(BinaryContext &BC) {
+   return Error::success();
+ }
+ 
++Error InterBBConstProp::runOnFunctions(BinaryContext &BC) {
++  using Facts = MCPlusBuilder::RegConstants;
++  const MCPlusBuilder &MIB = *BC.MIB;
++  uint64_t Proven = 0, Folded = 0, Comparisons = 0;
++  for (auto &Entry : BC.getBinaryFunctions()) {
++    BinaryFunction &BF = Entry.second;
++    if (!shouldOptimize(BF) || BF.isMultiEntry() || BF.hasEHRanges() ||
++        BF.hasJumpTables() || BF.isSplit() || BF.size() < 2)
++      continue;
++
++    // Start with no facts, including on back edges. An incoming fact must
++    // agree on every predecessor. Transfers can only add information as
++    // predecessor states improve. Do not mutate the CFG during iteration.
++    DenseMap<BinaryBasicBlock *, Facts> Out;
++    SmallSetVector<BinaryBasicBlock *, 16> Work;
++    for (BinaryBasicBlock &BB : llvm::reverse(BF)) {
++      Work.insert(&BB);
++      Out.try_emplace(&BB);
++    }
++    while (!Work.empty()) {
++      BinaryBasicBlock *BB = Work.pop_back_val();
++      Facts State;
++      if (!BB->isEntryPoint() && !BB->isLandingPad() && !BB->pred_empty()) {
++        State = Out[*BB->pred_begin()];
++        for (BinaryBasicBlock *Pred : BB->predecessors()) {
++          const Facts &Other = Out[Pred];
++          for (auto It = State.begin(); It != State.end();) {
++            auto P = Other.find(It->first);
++            if (P == Other.end() || P->second != It->second)
++              It = State.erase(It);
++            else
++              ++It;
++          }
++        }
++      }
++      for (const MCInst &I : *BB)
++        MIB.transferConstants(I, State);
++      if (State != Out[BB]) {
++        Out[BB] = std::move(State);
++        for (BinaryBasicBlock *Succ : BB->successors())
++          Work.insert(Succ);
++      }
++    }
++
++    bool Changed = false;
++    for (BinaryBasicBlock &BB : BF) {
++      if (BB.succ_size() != 2 || BB.size() < 2 || Out[&BB].empty())
++        continue;
++      const MCSymbol *TBB = nullptr, *FBB = nullptr;
++      MCInst *Cond = nullptr, *Uncond = nullptr;
++      if (!BB.analyzeBranch(TBB, FBB, Cond, Uncond) || !Cond ||
++          BB.getConditionalSuccessor(true) == BB.getConditionalSuccessor(false))
++        continue;
++      const unsigned Tail = Uncond ? 3 : 2;
++      if (BB.size() < Tail ||
++          Cond != &BB.getInstructionAtIndex(BB.size() - Tail + 1) ||
++          (Uncond && (Uncond != &BB.back() || MIB.isDynamicBranch(*Uncond) ||
++                      MIB.getSize(*Uncond) ||
++                      MIB.hasAnnotation(*Uncond, MCPlus::MCAnnotation::kLabel))))
++        continue;
++      // Both the compare and Jcc preserve GPR facts, so OUT is also the
++      // state before the compare. Do not look through pseudo instructions.
++      MCInst &Cmp = BB.getInstructionAtIndex(BB.size() - Tail);
++      auto Taken = MIB.evaluateConstantBranch(Cmp, *Cond, Out[&BB]);
++      if (!Taken)
++        continue;
++      BinaryBasicBlock *Dead = BB.getConditionalSuccessor(!*Taken);
++      BinaryBasicBlock *Live = BB.getConditionalSuccessor(*Taken);
++      const uint64_t Count = BB.getBranchInfo(*Dead).Count;
++      if (Count != BinaryBasicBlock::COUNT_NO_PROFILE && Count != 0)
++        continue;
++      ++Proven;
++      // A branch alone may be macro-fused with the compare. Only rewrite
++      // when both can go: the first instruction on the surviving path must
++      // overwrite arithmetic flags without consuming them (unlike SETE/ADC).
++      if (!opts::EliminateConstantBranches || Live->empty() ||
++          !MIB.overwritesArithmeticFlags(Live->front()))
++        continue;
++      BB.removeSuccessor(Dead);
++      if (BB.hasProfile())
++        BB.setSuccessorBranchInfo(*Live, BB.getExecutionCount(), 0);
++      BB.eraseInstructionAtIndex(BB.size() - Tail);
++      ++Comparisons;
++      ++Folded;
++      Changed = true;
++    }
++    if (Changed) {
++      BF.fixBranches();
++      assert(BF.validateCFG());
++    }
++  }
++  BC.outs() << "BOLT-INFO: inter-bb-const-prop: " << Proven << " proven, "
++            << Folded << " branches removed, " << Comparisons
++            << " comparisons removed.\n";
++  return Error::success();
++}
++
+ void EliminateUnreachableBlocks::runOnFunction(BinaryFunction &Function) {
+   BinaryContext &BC = Function.getBinaryContext();
+   unsigned Count;
+@@ -1263,16 +1371,37 @@ void Peepholes::removeUselessCondBranches(BinaryFunction &Function) {
+   }
+ }
+ 
++// Work backwards so that a folded suffix can absorb another factor.
++static uint64_t foldIMul(BinaryFunction &BF) {
++  const MCPlusBuilder &MIB = *BF.getBinaryContext().MIB;
++  uint64_t Removed = 0;
++  for (BinaryBasicBlock &BB : BF) {
++    for (size_t I = BB.size(); I >= 3; --I) {
++      if (MIB.foldImmediateMultiplies(BB.getInstructionAtIndex(I - 3),
++                                     BB.getInstructionAtIndex(I - 2),
++                                     BB.getInstructionAtIndex(I - 1))) {
++        BB.eraseInstructionAtIndex(I - 2);
++        ++Removed;
++      }
++    }
++  }
++  return Removed;
++}
++
+ Error Peepholes::runOnFunctions(BinaryContext &BC) {
+   const char Opts =
+       std::accumulate(opts::Peepholes.begin(), opts::Peepholes.end(), 0,
+                       [](const char A, const PeepholeOpts B) { return A | B; });
+-  if (Opts == PEEP_NONE)
++  const bool Fold = opts::X86FoldIMul && BC.isX86();
++  uint64_t Removed = 0;
++  if (Opts == PEEP_NONE && !Fold)
+     return Error::success();
+ 
+   for (auto &It : BC.getBinaryFunctions()) {
+     BinaryFunction &Function = It.second;
+     if (shouldOptimize(Function)) {
++      if (Fold)
++        Removed += foldIMul(Function);
+       if (Opts & PEEP_DOUBLE_JUMPS)
+         NumDoubleJumps += fixDoubleJumps(Function, false);
+       if (Opts & PEEP_TAILCALL_TRAPS)
+@@ -1282,6 +1411,9 @@ Error Peepholes::runOnFunctions(BinaryContext &BC) {
+       assert(Function.validateCFG());
+     }
+   }
++  if (Fold)
++    BC.outs() << "BOLT-INFO: x86-fold-imul: " << Removed
++              << " instructions removed.\n";
+   BC.outs() << "BOLT-INFO: Peephole: " << NumDoubleJumps
+             << " double jumps patched.\n"
+             << "BOLT-INFO: Peephole: " << TailCallTraps
+diff --git a/bolt/lib/Rewrite/BinaryPassManager.cpp b/bolt/lib/Rewrite/BinaryPassManager.cpp
+index 9bc3f1b..2185e09 100644
+--- a/bolt/lib/Rewrite/BinaryPassManager.cpp
++++ b/bolt/lib/Rewrite/BinaryPassManager.cpp
+@@ -71,6 +71,10 @@ static cl::opt<bool>
+                          cl::desc("eliminate unreachable code"), cl::init(true),
+                          cl::cat(BoltOptCategory));
+ 
++static cl::opt<bool> EnableInterBBConstProp(
++    "inter-bb-const-prop", cl::desc("propagate x86 constants across CFG edges"),
++    cl::init(false), cl::cat(BoltOptCategory));
++
+ static cl::opt<bool> JTFootprintReductionFlag(
+     "jt-footprint-reduction",
+     cl::desc("make jump tables size smaller at the cost of using more "
+@@ -463,6 +467,9 @@ Error BinaryFunctionPassManager::runAllPasses(BinaryContext &BC) {
+   Manager.registerPass(std::make_unique<ThreeWayBranch>(),
+                        opts::ThreeWayBranchFlag);
+ 
++  Manager.registerPass(std::make_unique<InterBBConstProp>(NeverPrint),
++                       BC.isX86() && EnableInterBBConstProp);
++
+   Manager.registerPass(std::make_unique<ReorderBasicBlocks>(PrintReordered));
+ 
+   Manager.registerPass(std::make_unique<EliminateUnreachableBlocks>(PrintUCE),
+diff --git a/bolt/lib/Target/X86/X86MCPlusBuilder.cpp b/bolt/lib/Target/X86/X86MCPlusBuilder.cpp
+index f2a52e1..2da254d 100644
+--- a/bolt/lib/Target/X86/X86MCPlusBuilder.cpp
++++ b/bolt/lib/Target/X86/X86MCPlusBuilder.cpp
+@@ -1693,6 +1693,167 @@ public:
+     llvm_unreachable("not implemented");
+   }
+ 
++  bool overwritesArithmeticFlags(const MCInst &Next) const override {
++    switch (Next.getOpcode()) {
++    case X86::CMP32ri:
++    case X86::CMP32ri8:
++    case X86::TEST32rr:
++    case X86::TEST64rr:
++    case X86::CMP32rr:
++    case X86::CMP64rr:
++    case X86::ADD32rr:
++    case X86::ADD64rr:
++    case X86::SUB32rr:
++    case X86::SUB64rr:
++    case X86::XOR32rr:
++    case X86::XOR64rr:
++      return true;
++    default:
++      return false;
++    }
++  }
++
++  // Deliberately whitelist instructions instead of relying on explicit defs:
++  // AL, AH, AX and RAX writes all invalidate a fact about EAX, as do calls.
++  void transferConstants(const MCInst &I, RegConstants &Values) const override {
++    if (I.getFlags() || isDynamicBranch(I)) {
++      Values.clear();
++      return;
++    }
++    switch (I.getOpcode()) {
++    case X86::MOV32ri:
++      if (I.getOperand(1).isImm())
++        Values[I.getOperand(0).getReg()] = I.getOperand(1).getImm();
++      else
++        Values.erase(I.getOperand(0).getReg());
++      return;
++    case X86::MOV32rr: {
++      auto Src = Values.find(I.getOperand(1).getReg());
++      if (Src == Values.end())
++        Values.erase(I.getOperand(0).getReg());
++      else
++        Values[I.getOperand(0).getReg()] = Src->second;
++      return;
++    }
++    case X86::XOR32rr:
++      if (I.getOperand(1).getReg() == I.getOperand(2).getReg())
++        Values[I.getOperand(0).getReg()] = 0;
++      else
++        Values.erase(I.getOperand(0).getReg());
++      return;
++    case X86::CMP32ri:
++    case X86::CMP32ri8:
++    case X86::CMP32rr:
++    case X86::TEST32rr:
++    case X86::JCC_1:
++    case X86::JCC_4:
++    case X86::JMP_1:
++    case X86::JMP_4:
++      return;
++    default:
++      Values.clear();
++    }
++  }
++
++  std::optional<bool>
++  evaluateConstantBranch(const MCInst &Cmp, const MCInst &Jcc,
++                         const RegConstants &Values) const override {
++    auto Plain = [&](const MCInst &I) {
++      if (I.getFlags() || MCPlus::getNumPrimeOperands(I) != 2)
++        return false;
++      for (unsigned N = 3; N < I.getNumOperands(); ++N)
++        if (getAnnotationAtOpIndex(I, N) != MCPlus::MCAnnotation::kOffset)
++          return false;
++      return true;
++    };
++    if ((Jcc.getOpcode() != X86::JCC_1 && Jcc.getOpcode() != X86::JCC_4) ||
++        !Plain(Jcc) || !Plain(Cmp) || !Cmp.getOperand(0).isReg())
++      return std::nullopt;
++    auto It = Values.find(Cmp.getOperand(0).getReg());
++    if (It == Values.end())
++      return std::nullopt;
++    uint32_t RHS;
++    switch (Cmp.getOpcode()) {
++    case X86::CMP32ri:
++    case X86::CMP32ri8:
++      if (!Cmp.getOperand(1).isImm())
++        return std::nullopt;
++      RHS = Cmp.getOperand(1).getImm();
++      break;
++    case X86::TEST32rr:
++      if (Cmp.getOperand(0).getReg() != Cmp.getOperand(1).getReg())
++        return std::nullopt;
++      RHS = 0;
++      break;
++    default:
++      return std::nullopt;
++    }
++    switch (Jcc.getOperand(1).getImm()) {
++    case X86::COND_E:
++      return It->second == RHS;
++    case X86::COND_NE:
++      return It->second != RHS;
++    default:
++      return std::nullopt;
++    }
++  }
++
++  bool foldImmediateMultiplies(MCInst &First, const MCInst &Second,
++                               const MCInst &Next) const override {
++    // Only accept ordinary register forms. In particular, do not remove a
++    // label, a fixed-size instruction or a symbolic immediate.
++    auto Width = [&](const MCInst &I) -> unsigned {
++      unsigned Bits;
++      switch (I.getOpcode()) {
++      case X86::IMUL32rri8:
++      case X86::IMUL32rri:
++        Bits = 32;
++        break;
++      case X86::IMUL64rri8:
++      case X86::IMUL64rri32:
++        Bits = 64;
++        break;
++      default:
++        return 0;
++      }
++      if (I.getFlags() || MCPlus::getNumPrimeOperands(I) != 3 ||
++          !I.getOperand(2).isImm())
++        return 0;
++      for (unsigned N = 4; N < I.getNumOperands(); ++N)
++        if (getAnnotationAtOpIndex(I, N) != MCPlus::MCAnnotation::kOffset)
++          return 0;
++      return Bits;
++    };
++
++    const unsigned Bits = Width(Second);
++    if (!Bits || Width(First) != Bits ||
++        First.getOperand(0).getReg() != Second.getOperand(0).getReg() ||
++        Second.getOperand(0).getReg() != Second.getOperand(1).getReg())
++      return false;
++
++    // IMUL's CF/OF depend on the intermediate value. Require an immediate
++    // flag overwrite without carry input, memory access or control transfer.
++    if (!overwritesArithmeticFlags(Next))
++      return false;
++
++    // Both factors are signed imm8/imm32, so their product fits in i64.
++    // A 32-bit destination truncates modulo 2^32 and clears the high half.
++    // In 64-bit mode the product must survive sign extension from imm32.
++    int64_t Product = SignExtend64<32>(First.getOperand(2).getImm()) *
++                      SignExtend64<32>(Second.getOperand(2).getImm());
++    if (Bits == 32)
++      Product = SignExtend64<32>(Product);
++    else if (!isInt<32>(Product))
++      return false;
++
++    if (Bits == 32)
++      First.setOpcode(isInt<8>(Product) ? X86::IMUL32rri8 : X86::IMUL32rri);
++    else
++      First.setOpcode(isInt<8>(Product) ? X86::IMUL64rri8 : X86::IMUL64rri32);
++    First.getOperand(2).setImm(Product);
++    return true;
++  }
++
+   bool shortenInstruction(MCInst &Inst,
+                           const MCSubtargetInfo &STI) const override {
+     unsigned OldOpcode = Inst.getOpcode();
+diff --git a/bolt/test/X86/fold-imul.s b/bolt/test/X86/fold-imul.s
+new file mode 100644
+index 0000000..addfca6
+--- /dev/null
++++ b/bolt/test/X86/fold-imul.s
+@@ -0,0 +1,55 @@
++## Adjacent IMULs can be combined only when the flags are dead.
++# RUN: llvm-mc -filetype=obj -triple x86_64-unknown-linux %s -o %t.o
++# RUN: ld.lld --emit-relocs %t.o -o %t.exe
++# RUN: llvm-bolt %t.exe --lite=0 --peepholes=none -o %t.off
++# RUN: llvm-objdump -d --no-print-imm-hex %t.off | FileCheck %s --check-prefix=OFF
++# RUN: llvm-bolt %t.exe --lite=0 --peepholes=none --x86-fold-imul -o %t.on | FileCheck %s --check-prefix=LOG
++# RUN: llvm-objdump -d --no-print-imm-hex %t.on | FileCheck %s
++# LOG: x86-fold-imul: 4 instructions removed.
++# OFF: imulq $-7, %rdi, %rax
++# OFF-NEXT: imulq $13, %rax, %rax
++# CHECK: imulq $-91, %rdi, %rax
++# CHECK-NEXT: testq
++# CHECK-NEXT: imull $262147, %eax, %eax
++# CHECK-NEXT: xorl
++# CHECK-NEXT: imulq $3553, %rax, %rax
++# CHECK-NEXT: addq
++# CHECK-NEXT: imulq $3, %rax, %rax
++# CHECK-NEXT: imulq $5, %rax, %rax
++# CHECK-NEXT: seto
++# CHECK-NEXT: imulq $65537, %rax, %rax
++# CHECK-NEXT: imulq $65539, %rax, %rax
++# CHECK-NEXT: testq
++# CHECK-NEXT: imulq $3, (%rdi), %rax
++# CHECK-NEXT: imulq $5, %rax, %rax
++# CHECK-NEXT: testq
++# CHECK-NEXT: imulq $3, %rax, %rax
++# CHECK-NEXT: imulq $5, %rax, %rax
++# CHECK-NEXT: retq
++.text
++.globl _start
++.type _start,@function
++_start:
++  imulq $-7, %rdi, %rax
++  imulq $13, %rax, %rax
++  testq %rax, %rax
++  imull $65537, %eax, %eax
++  imull $65539, %eax, %eax
++  xorl %ecx, %eax
++  imulq $11, %rax, %rax
++  imulq $17, %rax, %rax
++  imulq $19, %rax, %rax
++  addq %rcx, %rax
++  imulq $3, %rax, %rax
++  imulq $5, %rax, %rax
++  seto %cl
++  imulq $65537, %rax, %rax
++  imulq $65539, %rax, %rax
++  testq %rax, %rax
++  imulq $3, (%rdi), %rax
++  imulq $5, %rax, %rax
++  testq %rax, %rax
++  imulq $3, %rax, %rax
++  imulq $5, %rax, %rax
++  retq
++.size _start, .-_start
+diff --git a/bolt/test/X86/inter-bb-const-prop.s b/bolt/test/X86/inter-bb-const-prop.s
+new file mode 100644
+index 0000000..83beccc
+--- /dev/null
++++ b/bolt/test/X86/inter-bb-const-prop.s
+@@ -0,0 +1,55 @@
++## A diamond agrees on ECX. A conflicting predecessor and a partial write
++## must block propagation. The SETE successor needs the original flags.
++# RUN: llvm-mc -filetype=obj -triple x86_64-unknown-linux %s -o %t.o
++# RUN: ld.lld --emit-relocs %t.o -o %t.exe
++# RUN: llvm-bolt %t.exe --lite=0 --bolt-info=0 -o %t.off
++# RUN: llvm-bolt %t.exe --lite=0 --bolt-info=0 --inter-bb-const-prop --redundant-branch-elimination=0 -o %t.analysis | FileCheck %s --check-prefix=PROBE
++# RUN: cmp %t.off %t.analysis
++# RUN: llvm-bolt %t.exe --lite=0 --inter-bb-const-prop -o %t.on | FileCheck %s --check-prefix=LOG
++# RUN: llvm-objdump -d --no-print-imm-hex %t.on | FileCheck %s
++# PROBE: inter-bb-const-prop: 2 proven, 0 branches removed, 0 comparisons removed.
++# LOG: inter-bb-const-prop: 2 proven, 1 branches removed, 1 comparisons removed.
++# CHECK-LABEL: <_start>:
++# CHECK-NOT: cmpl
++# CHECK: addl
++# CHECK-LABEL: <flags>:
++# CHECK: cmpl
++# CHECK-NEXT: j{{e|ne}}
++# CHECK: sete
++# CHECK-LABEL: <conflict>:
++# CHECK: cmpl
++# CHECK-NEXT: j{{e|ne}}
++# CHECK-LABEL: <partial>:
++# CHECK: cmpl
++# CHECK-NEXT: j{{e|ne}}
++.text
++.macro diamond name,other,mode
++.globl \name
++.type \name,@function
++\name:
++  testl %edi, %edi
++  je 1f
++  movl $7, %ecx
++  jmp 2f
++1:
++  movl $\other, %ecx
++2:
++.if \mode == 2
++  movb %al, %cl
++.endif
++  cmpl $7, %ecx
++  jne 3f
++.if \mode == 1
++  sete %al
++.else
++  addl %ecx, %eax
++.endif
++  retq
++3:
++  ud2
++.size \name, .-\name
++.endm
++diamond _start,7,0
++diamond flags,7,1
++diamond conflict,8,0
++diamond partial,7,2

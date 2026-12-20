@@ -1,0 +1,7 @@
+PASS bolt/include/bolt/Core/MCPlusBuilder.h
+PASS bolt/include/bolt/Passes/BinaryPasses.h
+PASS bolt/lib/Passes/BinaryPasses.cpp
+PASS bolt/lib/Rewrite/BinaryPassManager.cpp
+PASS bolt/lib/Target/X86/X86MCPlusBuilder.cpp
+PASS bolt/test/X86/fold-imul.s
+PASS bolt/test/X86/inter-bb-const-prop.s
